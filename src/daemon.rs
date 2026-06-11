@@ -1,0 +1,384 @@
+use crate::{fb::Framebuffer, mpv, player, state};
+use anyhow::{bail, Context, Result};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// /dopagaki on: モード有効化。再生自体は次のUserPromptSubmit hookから
+pub fn cmd_on() -> Result<()> {
+    std::fs::write(state::on_file(), "")?;
+    if state::queue_len() < 5 {
+        // フィード取得は遅い(10-30秒)のでここで先行して仕込んでおく
+        match state::spawn_fetch_feed() {
+            Ok(Some(_)) => println!("おすすめフィードを取得中..."),
+            Ok(None) => {}
+            Err(e) => eprintln!("フィード取得の起動に失敗: {e}"),
+        }
+    }
+    println!(
+        "dopagakiモード ON (キュー残{}件)。次のプロンプト送信から再生されます。",
+        state::queue_len()
+    );
+    Ok(())
+}
+
+pub fn cmd_off() -> Result<()> {
+    let _ = std::fs::remove_file(state::on_file());
+    hook_stop();
+    println!("dopagakiモード OFF");
+    Ok(())
+}
+
+pub fn cmd_status() -> Result<()> {
+    println!("mode: {}", if state::is_on() { "on" } else { "off" });
+    println!(
+        "player: {}",
+        match state::pid_alive(&state::player_pid_file()) {
+            Some(pid) => format!("running (pid {pid})"),
+            None => "stopped".into(),
+        }
+    );
+    println!("queue: {}件", state::queue_len());
+    println!(
+        "fetcher: {}",
+        if state::pid_alive(&state::fetch_pid_file()).is_some() {
+            "running"
+        } else {
+            "idle"
+        }
+    );
+    Ok(())
+}
+
+/// UserPromptSubmit hook: 即returnが必須(ペイン作成だけして戻る)
+pub fn hook_start() -> Result<()> {
+    if !state::is_on() {
+        return Ok(());
+    }
+    if state::pid_alive(&state::player_pid_file()).is_some() {
+        return Ok(()); // 再生中
+    }
+    state::stop_bgm();
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new("tmux");
+    cmd.args(["split-window", "-d", "-h", "-P", "-F", "#{pane_id}"]);
+    // hookはClaude Codeのペイン内で実行されるので、そのペインの隣に分割する
+    if let Ok(p) = std::env::var("TMUX_PANE") {
+        cmd.args(["-t", &p]);
+    }
+    // stderrをログへ(ペインが閉じても原因を追えるように)。stdoutはペインに表示
+    cmd.arg(format!(
+        "{} pane-player 2>>{}",
+        exe.display(),
+        state::tmp_dir().join("player.log").display()
+    ));
+    let out = cmd.output().context("tmux split-window実行失敗")?;
+    if !out.status.success() {
+        bail!(
+            "tmux split-window: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    std::fs::write(
+        state::pane_id_file(),
+        String::from_utf8_lossy(&out.stdout).trim(),
+    )?;
+    Ok(())
+}
+
+/// Stop hook / off: pane-playerを止めて残骸を掃除する
+pub fn hook_stop() {
+    // pane-playerにSIGTERM(自前でfbクリアして終了し、ペインも閉じる)
+    if let Some(pid) = state::pid_alive(&state::player_pid_file()) {
+        let _ = Command::new("kill").arg(pid.to_string()).output();
+        for _ in 0..20 {
+            if state::pid_alive(&state::player_pid_file()).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // yt-dlp等でブロック中だとSIGTERMフラグを処理できないのでSIGKILLへ昇格
+        // (後始末はこの関数のフォールバックで行う)
+        if state::pid_alive(&state::player_pid_file()).is_some() {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+            for _ in 0..10 {
+                if state::pid_alive(&state::player_pid_file()).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    // 以下はフォールバック(player自身のクリーンアップが正常なら大半は空振り)
+    let _ = Command::new("pkill")
+        .args(["-f", "vo-image-outdir=/dev/shm/dopagaki"])
+        .output();
+    if let Ok(pane) = std::fs::read_to_string(state::pane_id_file()) {
+        let _ = Command::new("tmux")
+            .args(["kill-pane", "-t", pane.trim()])
+            .output();
+    }
+    let _ = std::fs::remove_file(state::pane_id_file());
+    if let (Ok(fb), Ok(s)) = (
+        Framebuffer::open(),
+        std::fs::read_to_string(state::region_file()),
+    ) {
+        let v: Vec<u32> = s.trim().split(',').filter_map(|t| t.parse().ok()).collect();
+        if let [x, y, w, h] = v[..] {
+            let _ = fb.clear(x, y, w, h);
+        }
+    }
+    let _ = std::fs::remove_file(state::region_file());
+    let _ = std::fs::remove_file(state::player_pid_file());
+    player::cleanup_frames();
+    let _ = std::fs::remove_file(mpv::SOCK);
+    // fbterm/tmuxに残像領域を再描画させる
+    let _ = Command::new("tmux").arg("refresh-client").output();
+}
+
+fn ensure_fetcher(fetcher: &mut Option<Child>) {
+    // 終了済みの子を回収(ゾンビ防止)
+    if let Some(c) = fetcher.as_mut() {
+        if c.try_wait().ok().flatten().is_some() {
+            *fetcher = None;
+        }
+    }
+    if fetcher.is_none() {
+        match state::spawn_fetch_feed() {
+            Ok(c) => *fetcher = c,
+            Err(e) => eprintln!("フィード取得の起動に失敗: {e}"),
+        }
+    }
+}
+
+/// キューから次のURLを取る。空ならフィード取得を待つ(最大2分)
+fn next_video(term: &AtomicBool, fetcher: &mut Option<Child>) -> Result<Option<String>> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if term.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(u) = state::queue_pop()? {
+            return Ok(Some(u));
+        }
+        ensure_fetcher(fetcher);
+        if Instant::now() > deadline {
+            eprintln!("キューが補充されないため終了します");
+            return Ok(None);
+        }
+        println!("キューが空です。おすすめフィード取得中...");
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// 1つのmpvプロセスでキューの動画を連続再生する。
+/// フレームが出始めたら次のURLを loadfile append で先読みし、
+/// --prefetch-playlist によって動画間のyt-dlp待ちを消す。
+/// playlist-pos の変化で動画切り替わりを検知してコメントを更新する。
+fn run_session(
+    fb: &Framebuffer,
+    pane: &str,
+    mpv_child: &mut Child,
+    term: &Arc<AtomicBool>,
+    fetcher: &mut Option<Child>,
+    first_url: String,
+    font: &Option<std::sync::Arc<ab_glyph::FontVec>>,
+) -> Result<()> {
+    let mut bl = player::Blitter::new(fb, pane)?;
+    let mut tick = 0u64;
+    let mut paused = false;
+    // 現在の動画のYouTube URL(コメント取得・GAS送信用)
+    let mut current_url = first_url.clone();
+    // loadfileした次の動画のYouTube URL(切り替わり検知時にコメント取得開始)
+    let mut pending_url: Option<String> = None;
+    let mut playlist_pos: i64 = 0;
+    let mut next_loaded = false;
+    let mut play_start = Instant::now();
+    // 現在の動画で最初にフレームが出た時点の累積blit数
+    let mut video_blits_base = 0u64;
+    let mut video_start = Instant::now();
+    let mut comments: Option<std::thread::JoinHandle<Option<crate::danmaku::VideoInfo>>> =
+        Some(player::spawn_comment_fetch(first_url));
+
+    loop {
+        if term.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if mpv_child.try_wait()?.is_some() {
+            crate::gas::send_time(&current_url, play_start.elapsed().as_secs());
+            return Ok(());
+        }
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(100));
+
+        let time_pos = mpv::get_property(mpv::SOCK, "time-pos")
+            .ok()
+            .and_then(|v| v.as_f64());
+        player::poll_comments(&mut comments, &mut bl, font, time_pos);
+
+        if !bl.tick(tick, time_pos)? {
+            let _ = mpv_child.kill();
+            return Ok(());
+        }
+
+        // 500msごとにplaylist-posを確認して動画切り替わりを検知
+        if tick % 5 == 0 {
+            if let Some(pos) = mpv::get_property(mpv::SOCK, "playlist-pos")
+                .ok()
+                .and_then(|v| v.as_i64())
+            {
+                if pos != playlist_pos {
+                    crate::gas::send_time(&current_url, play_start.elapsed().as_secs());
+                    playlist_pos = pos;
+                    next_loaded = false;
+                    play_start = Instant::now();
+                    video_start = Instant::now();
+                    video_blits_base = bl.blits;
+                    bl.clear_overlay();
+
+                    if let Some(url) = pending_url.take() {
+                        current_url = url.clone();
+                        comments = Some(player::spawn_comment_fetch(url.clone()));
+                        println!("▶ {url}");
+                        eprintln!("[{}] ▶ {url}", now());
+                        crate::gas::send_start(&url);
+                    }
+                }
+            }
+        }
+
+        // 5秒ごとに一時停止状態を確認
+        if tick % 50 == 0 {
+            paused = mpv::get_property(mpv::SOCK, "pause")
+                .map(|v| v.as_bool().unwrap_or(false))
+                .unwrap_or(false);
+        }
+        if paused {
+            continue;
+        }
+
+        // フレームが3枚出始めたら次のURLをloadfileで先読み
+        let video_blits = bl.blits.saturating_sub(video_blits_base);
+        if !next_loaded && video_blits >= 3 {
+            if state::queue_len() <= 3 {
+                ensure_fetcher(fetcher);
+            }
+            match state::queue_pop() {
+                Ok(Some(next_url)) => {
+                    let _ = mpv::loadfile_append(mpv::SOCK, &next_url);
+                    pending_url = Some(next_url);
+                    next_loaded = true;
+                    eprintln!("[{}] 次の動画を先読み", now());
+                }
+                _ => {
+                    ensure_fetcher(fetcher);
+                }
+            }
+        }
+
+        // 映像なし監視: 45秒待っても1フレームも出ない → playlist-nextでスキップ
+        if video_blits == 0 && video_start.elapsed() > Duration::from_secs(45) {
+            eprintln!("映像が始まらないためスキップ");
+            if next_loaded {
+                let _ = mpv::playlist_next(mpv::SOCK);
+                video_start = Instant::now();
+            } else {
+                let _ = mpv_child.kill();
+                return Ok(());
+            }
+        }
+        // 停止監視: 再生は始まったが30秒新フレームがない
+        if video_blits > 0 && bl.last_blit.elapsed() > Duration::from_secs(30) && bl.reg.active {
+            eprintln!("映像停止のためスキップ");
+            if next_loaded {
+                let _ = mpv::playlist_next(mpv::SOCK);
+                video_start = Instant::now();
+                video_blits_base = bl.blits;
+            } else {
+                let _ = mpv_child.kill();
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// ペイン内で常駐し、キューの動画を順に再生する。
+/// 動画ごとに: コメント(プリフェッチ済み)→mpv起動→fbブリット→次へ。
+pub fn pane_player() -> Result<()> {
+    let term = Arc::new(AtomicBool::new(false));
+    for sig in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        signal_hook::flag::register(sig, Arc::clone(&term))?;
+    }
+    std::fs::write(state::player_pid_file(), std::process::id().to_string())?;
+    eprintln!("[{}] pane-player起動 (pid {})", now(), std::process::id());
+
+    // エラー経路でも必ずクリーンアップを通す
+    let result = pane_player_loop(&term);
+    if let Err(e) = &result {
+        eprintln!("[{}] pane-playerエラー: {e}", now());
+    }
+
+    if let Ok(fb) = Framebuffer::open() {
+        if let Ok(s) = std::fs::read_to_string(state::region_file()) {
+            let v: Vec<u32> = s.trim().split(',').filter_map(|t| t.parse().ok()).collect();
+            if let [x, y, w, h] = v[..] {
+                let _ = fb.clear(x, y, w, h);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(state::region_file());
+    player::cleanup_frames();
+    let _ = std::fs::remove_file(mpv::SOCK);
+    let _ = std::fs::remove_file(state::player_pid_file());
+    let _ = std::fs::remove_file(state::pane_id_file());
+    let _ = Command::new("tmux").arg("refresh-client").output();
+    eprintln!("[{}] pane-player終了", now());
+    result
+}
+
+fn now() -> String {
+    let out = Command::new("date").arg("+%H:%M:%S").output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn pane_player_loop(term: &Arc<AtomicBool>) -> Result<()> {
+    let pane =
+        std::env::var("TMUX_PANE").context("TMUX_PANE未設定(tmuxペイン内で実行してください)")?;
+    let _ = std::fs::write(state::pane_id_file(), &pane);
+    std::fs::create_dir_all(player::FRAMES_DIR)?;
+    let fb = Framebuffer::open()?;
+    state::stop_bgm();
+    let font = match crate::overlay::load_font() {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("フォント読み込み失敗(弾幕なしで動作): {e}");
+            None
+        }
+    };
+
+    let mut fetcher: Option<Child> = None;
+
+    // 最初の動画を取得してmpvを起動。以降は run_session 内で loadfile append で継続。
+    let url = match next_video(term, &mut fetcher)? {
+        Some(u) => u,
+        None => return Ok(()),
+    };
+    if state::queue_len() <= 3 {
+        ensure_fetcher(&mut fetcher);
+    }
+    println!("▶ {url}");
+    eprintln!("[{}] ▶ {url}", now());
+    crate::gas::send_start(&url);
+
+    let mut mpv_child = player::spawn_mpv_child(&url)?;
+    let res = run_session(&fb, &pane, &mut mpv_child, term, &mut fetcher, url, &font);
+    let _ = mpv_child.kill();
+    let _ = mpv_child.wait();
+    res
+}
