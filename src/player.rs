@@ -46,6 +46,14 @@ pub fn mpv_args(urls: &[String]) -> Vec<String> {
         // YouTubeのbot-check回避(ssbrowseと同じ)
         "--ytdl-raw-options-append=js-runtimes=node".into(),
         "--ytdl-raw-options-append=remote-components=ejs:github".into(),
+        // このマシンのpipewireは壊れており(client-rt.conf欠落)、デフォルトAOのまま
+        // m/9/0キーでAO再初期化が走るとmpvごと異常終了してペインが消える
+        "--ao=alsa".into(),
+        "--mute=yes".into(),
+        // vo=imageはOSD合成非対応な上、OSDバーを出すキー(0/9/1/5等)で
+        // OSD描画経路が非決定的にSIGSEGVするため全面無効化
+        "--osd-level=0".into(),
+        "--osd-bar=no".into(),
     ];
     if let Some(cookies) = cookies_path() {
         a.push(format!("--ytdl-raw-options-append=cookies={}", cookies.display()));

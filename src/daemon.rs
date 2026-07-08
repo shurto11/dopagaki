@@ -152,23 +152,29 @@ fn ensure_fetcher(fetcher: &mut Option<Child>) {
     }
 }
 
-/// キューから次のURLを取る。空ならフィード取得を待つ(最大2分)
-fn next_video(term: &AtomicBool, fetcher: &mut Option<Child>) -> Result<Option<String>> {
+/// 最初の1本の直URLが解決されるまで、フィードを補充しつつ待つ(最大2分)。
+/// 解決は resolver スレッドが先行実行しているので、通常は数秒で返る。
+fn wait_first(
+    term: &AtomicBool,
+    fetcher: &mut Option<Child>,
+    pipeline: &crate::resolver::Pipeline,
+) -> Option<crate::resolver::Video> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if term.load(Ordering::Relaxed) {
-            return Ok(None);
+            return None;
         }
-        if let Some(u) = state::queue_pop()? {
-            return Ok(Some(u));
+        if state::queue_len() <= 3 {
+            ensure_fetcher(fetcher);
         }
-        ensure_fetcher(fetcher);
+        if let Some(v) = pipeline.next_blocking(Duration::from_millis(1000)) {
+            return Some(v);
+        }
         if Instant::now() > deadline {
             eprintln!("キューが補充されないため終了します");
-            return Ok(None);
+            return None;
         }
         println!("キューが空です。おすすめフィード取得中...");
-        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
@@ -182,14 +188,16 @@ fn run_session(
     mpv_child: &mut Child,
     term: &Arc<AtomicBool>,
     fetcher: &mut Option<Child>,
-    first_url: String,
+    pipeline: &crate::resolver::Pipeline,
+    first_page: String,
     font: &Option<std::sync::Arc<ab_glyph::FontVec>>,
+    skip: &Arc<AtomicBool>,
 ) -> Result<()> {
     let mut bl = player::Blitter::new(fb, pane)?;
     let mut tick = 0u64;
     let mut paused = false;
     // 現在の動画のYouTube URL(コメント取得・GAS送信用)
-    let mut current_url = first_url.clone();
+    let mut current_url = first_page.clone();
     // loadfileした次の動画のYouTube URL(切り替わり検知時にコメント取得開始)
     let mut pending_url: Option<String> = None;
     let mut playlist_pos: i64 = 0;
@@ -199,7 +207,7 @@ fn run_session(
     let mut video_blits_base = 0u64;
     let mut video_start = Instant::now();
     let mut comments: Option<std::thread::JoinHandle<Option<crate::danmaku::VideoInfo>>> =
-        Some(player::spawn_comment_fetch(first_url));
+        Some(player::spawn_comment_fetch(first_page));
 
     loop {
         if term.load(Ordering::Relaxed) {
@@ -220,6 +228,23 @@ fn run_session(
         if !bl.tick(tick, time_pos)? {
             let _ = mpv_child.kill();
             return Ok(());
+        }
+
+        // touch-clientの上下スワイプで次の動画へ。プレイリスト操作はここに集約し、
+        // 先読み(next_loaded/pending_url)の状態と齟齬が出ないようにする
+        if skip.swap(false, Ordering::Relaxed) {
+            if next_loaded {
+                let _ = mpv::playlist_next(mpv::SOCK);
+            } else if let Some(v) = pipeline.try_next() {
+                // 先読み未完: 解決済みの直URLを足してから送る
+                let _ = mpv::loadfile_append(mpv::SOCK, &v.direct_url);
+                pending_url = Some(v.page_url);
+                next_loaded = true;
+                let _ = mpv::playlist_next(mpv::SOCK);
+            }
+            // 切り替わり後の無映像監視タイマをリセット(playlist-pos変化は次tickで拾う)
+            video_start = Instant::now();
+            video_blits_base = bl.blits;
         }
 
         // 500msごとにplaylist-posを確認して動画切り替わりを検知
@@ -258,22 +283,21 @@ fn run_session(
             continue;
         }
 
-        // フレームが3枚出始めたら次のURLをloadfileで先読み
+        // 最初のフレームが出たら、解決済みの次URLをloadfileで先読み。
+        // 直URLなのでmpvはytdl_hookを起動せず、切替時のyt-dlp待ちが消える。
         let video_blits = bl.blits.saturating_sub(video_blits_base);
-        if !next_loaded && video_blits >= 3 {
+        if !next_loaded && video_blits >= 1 {
             if state::queue_len() <= 3 {
                 ensure_fetcher(fetcher);
             }
-            match state::queue_pop() {
-                Ok(Some(next_url)) => {
-                    let _ = mpv::loadfile_append(mpv::SOCK, &next_url);
-                    pending_url = Some(next_url);
-                    next_loaded = true;
-                    eprintln!("[{}] 次の動画を先読み", now());
-                }
-                _ => {
-                    ensure_fetcher(fetcher);
-                }
+            if let Some(v) = pipeline.try_next() {
+                let _ = mpv::loadfile_append(mpv::SOCK, &v.direct_url);
+                eprintln!("[{}] 次の動画を先読み: {}", now(), v.page_url);
+                pending_url = Some(v.page_url);
+                next_loaded = true;
+            } else {
+                // resolver がまだ解決中。フィードを切らさないようにだけしておく
+                ensure_fetcher(fetcher);
             }
         }
 
@@ -364,20 +388,35 @@ fn pane_player_loop(term: &Arc<AtomicBool>) -> Result<()> {
 
     let mut fetcher: Option<Child> = None;
 
-    // 最初の動画を取得してmpvを起動。以降は run_session 内で loadfile append で継続。
-    let url = match next_video(term, &mut fetcher)? {
-        Some(u) => u,
+    // 直URLの先行解決パイプライン(ytdl_hookの15秒待ちを再生裏で潰す)
+    let pipeline = crate::resolver::Pipeline::start(Arc::clone(term));
+
+    // 最初の動画は解決済みの直URLでmpvを起動。以降は run_session 内で
+    // 解決済み直URLの loadfile append で継続する。
+    let first = match wait_first(term, &mut fetcher, &pipeline) {
+        Some(v) => v,
         None => return Ok(()),
     };
-    if state::queue_len() <= 3 {
-        ensure_fetcher(&mut fetcher);
-    }
-    println!("▶ {url}");
-    eprintln!("[{}] ▶ {url}", now());
-    crate::gas::send_start(&url);
+    println!("▶ {}", first.page_url);
+    eprintln!("[{}] ▶ {}", now(), first.page_url);
+    crate::gas::send_start(&first.page_url);
 
-    let mut mpv_child = player::spawn_mpv_child(&url)?;
-    let res = run_session(&fb, &pane, &mut mpv_child, term, &mut fetcher, url, &font);
+    // touch-server クライアント: 上下スワイプで skip を立てる(プロセス終了で道連れ)
+    let skip = Arc::new(AtomicBool::new(false));
+    crate::touch::spawn(Arc::clone(&skip));
+
+    let mut mpv_child = player::spawn_mpv_child(&first.direct_url)?;
+    let res = run_session(
+        &fb,
+        &pane,
+        &mut mpv_child,
+        term,
+        &mut fetcher,
+        &pipeline,
+        first.page_url,
+        &font,
+        &skip,
+    );
     let _ = mpv_child.kill();
     let _ = mpv_child.wait();
     res

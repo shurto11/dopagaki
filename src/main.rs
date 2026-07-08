@@ -6,7 +6,9 @@ mod mpv;
 mod overlay;
 mod player;
 mod render;
+mod resolver;
 mod state;
+mod touch;
 mod tmux;
 
 use anyhow::Result;
