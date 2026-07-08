@@ -59,6 +59,9 @@ pub fn hook_start() -> Result<()> {
     if state::pid_alive(&state::player_pid_file()).is_some() {
         return Ok(()); // 再生中
     }
+    if state::pid_alive(&state::standalone_pid_file()).is_some() {
+        return Ok(()); // standalone再生中(frames/IPCソケットを共有するため二重起動しない)
+    }
     state::stop_bgm();
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new("tmux");
@@ -89,6 +92,11 @@ pub fn hook_start() -> Result<()> {
 
 /// Stop hook / off: pane-playerを止めて残骸を掃除する
 pub fn hook_stop() {
+    // standalone再生中はhooks管轄外なので何もしない
+    // (pkill -f のフォールバックがstandaloneのmpvまで殺してしまうのを防ぐ)
+    if state::pid_alive(&state::standalone_pid_file()).is_some() {
+        return;
+    }
     // pane-playerにSIGTERM(自前でfbクリアして終了し、ペインも閉じる)
     if let Some(pid) = state::pid_alive(&state::player_pid_file()) {
         let _ = Command::new("kill").arg(pid.to_string()).output();
@@ -196,6 +204,8 @@ fn run_session(
     let mut bl = player::Blitter::new(fb, pane)?;
     let mut tick = 0u64;
     let mut paused = false;
+    // セッション非表示(task-varで別セッションへ切替等)の間はmpvごと一時停止する
+    let mut was_visible = bl.reg.active;
     // 現在の動画のYouTube URL(コメント取得・GAS送信用)
     let mut current_url = first_page.clone();
     // loadfileした次の動画のYouTube URL(切り替わり検知時にコメント取得開始)
@@ -228,6 +238,17 @@ fn run_session(
         if !bl.tick(tick, time_pos)? {
             let _ = mpv_child.kill();
             return Ok(());
+        }
+
+        // 表示状態の変化でmpvを一時停止/再開(非表示中のデコードCPUと再生進行を止める)。
+        // 手動一時停止(Space)とは独立: 非表示→表示の遷移時のみ再開する
+        if bl.reg.active != was_visible {
+            was_visible = bl.reg.active;
+            let _ = mpv::set_pause(!bl.reg.active);
+            if bl.reg.active {
+                // 非表示中に経過した時間で無映像監視が誤発動しないようにリセット
+                video_start = Instant::now();
+            }
         }
 
         // touch-clientの上下スワイプで次の動画へ。プレイリスト操作はここに集約し、
@@ -302,7 +323,8 @@ fn run_session(
         }
 
         // 映像なし監視: 45秒待っても1フレームも出ない → playlist-nextでスキップ
-        if video_blits == 0 && video_start.elapsed() > Duration::from_secs(45) {
+        // (非表示中はブリットが止まるので数えない)
+        if bl.reg.active && video_blits == 0 && video_start.elapsed() > Duration::from_secs(45) {
             eprintln!("映像が始まらないためスキップ");
             if next_loaded {
                 let _ = mpv::playlist_next(mpv::SOCK);
@@ -342,7 +364,7 @@ pub fn pane_player() -> Result<()> {
     eprintln!("[{}] pane-player起動 (pid {})", now(), std::process::id());
 
     // エラー経路でも必ずクリーンアップを通す
-    let result = pane_player_loop(&term);
+    let result = pane_player_loop(&term, false);
     if let Err(e) = &result {
         eprintln!("[{}] pane-playerエラー: {e}", now());
     }
@@ -365,16 +387,71 @@ pub fn pane_player() -> Result<()> {
     result
 }
 
+/// task-var等から起動する常駐モード: 現在のペインでキューの動画を連続再生し続ける。
+/// hooksのon/offフラグとは独立に動き、mpvが死んでも次の動画で再開する。
+/// 終了はSIGTERM/SIGINT(ペインやセッションのkillで送られる)。
+pub fn standalone() -> Result<()> {
+    let term = Arc::new(AtomicBool::new(false));
+    for sig in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        signal_hook::flag::register(sig, Arc::clone(&term))?;
+    }
+    std::fs::write(state::standalone_pid_file(), std::process::id().to_string())?;
+    eprintln!("[{}] standalone起動 (pid {})", now(), std::process::id());
+    println!("dopagaki standalone: キューの動画を連続再生します (Ctrl-Cで終了)");
+
+    while !term.load(Ordering::Relaxed) {
+        if let Err(e) = pane_player_loop(&term, true) {
+            eprintln!("[{}] standaloneセッションエラー: {e}", now());
+            println!("再生エラー、3秒後に再試行します: {e:#}");
+            // 恒常的な失敗(ネットワーク断等)でCPUを食い潰さないように間を置く
+            for _ in 0..30 {
+                if term.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        } else {
+            // mpv終了(全再生完了・スキップ末尾など)。次の動画で再開
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    // クリーンアップ(pane_playerと同様。ペインは自分のものなので触らない)
+    if let Ok(fb) = Framebuffer::open() {
+        if let Ok(s) = std::fs::read_to_string(state::region_file()) {
+            let v: Vec<u32> = s.trim().split(',').filter_map(|t| t.parse().ok()).collect();
+            if let [x, y, w, h] = v[..] {
+                let _ = fb.clear(x, y, w, h);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(state::region_file());
+    player::cleanup_frames();
+    let _ = std::fs::remove_file(mpv::SOCK);
+    let _ = std::fs::remove_file(state::standalone_pid_file());
+    let _ = Command::new("tmux").arg("refresh-client").output();
+    eprintln!("[{}] standalone終了", now());
+    Ok(())
+}
+
 fn now() -> String {
     let out = Command::new("date").arg("+%H:%M:%S").output();
     out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
 }
 
-fn pane_player_loop(term: &Arc<AtomicBool>) -> Result<()> {
+fn pane_player_loop(term: &Arc<AtomicBool>, standalone: bool) -> Result<()> {
     let pane =
         std::env::var("TMUX_PANE").context("TMUX_PANE未設定(tmuxペイン内で実行してください)")?;
-    let _ = std::fs::write(state::pane_id_file(), &pane);
+    if !standalone {
+        // pane_idはhook-stopのkill-paneフォールバックが使う。standaloneのペインは
+        // hooksに管理させないため書かない
+        let _ = std::fs::write(state::pane_id_file(), &pane);
+    }
     std::fs::create_dir_all(player::FRAMES_DIR)?;
     let fb = Framebuffer::open()?;
     state::stop_bgm();

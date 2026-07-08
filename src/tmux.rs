@@ -27,7 +27,9 @@ pub fn pane_exists(pane_id: &str) -> bool {
 }
 
 pub fn pane_region(pane_id: Option<&str>, fb_w: u32, fb_h: u32) -> Result<PaneRegion> {
-    let fmt = "#{window_active},#{pane_left},#{pane_top},#{pane_width},#{pane_height},#{window_width},#{window_height}";
+    // session_attached: ペインのセッションにクライアントがattachしているか。
+    // 別セッション表示中(task-varでの切替後など)はactive=falseにして描画を止める
+    let fmt = "#{window_active},#{pane_left},#{pane_top},#{pane_width},#{pane_height},#{window_width},#{window_height},#{session_attached}";
     let mut cmd = Command::new("tmux");
     cmd.args(["display-message", "-p"]);
     if let Some(id) = pane_id {
@@ -48,7 +50,7 @@ pub fn pane_region(pane_id: Option<&str>, fb_w: u32, fb_h: u32) -> Result<PaneRe
         .map(|t| t.parse())
         .collect::<Result<_, _>>()
         .with_context(|| format!("tmux出力のパース失敗: {}", s.trim()))?;
-    if v.len() != 7 || v[5] == 0 || v[6] == 0 {
+    if v.len() != 8 || v[5] == 0 || v[6] == 0 {
         bail!("tmux出力が想定外: {}", s.trim());
     }
     // セルサイズ = floor(fb寸法 / windowセル数)。fbtermの左右マージン(~3px)は無視で実用上OK
@@ -59,6 +61,6 @@ pub fn pane_region(pane_id: Option<&str>, fb_w: u32, fb_h: u32) -> Result<PaneRe
         y: v[2] * ch,
         w: v[3] * cw,
         h: v[4] * ch,
-        active: v[0] == 1,
+        active: v[0] == 1 && v[7] >= 1,
     })
 }

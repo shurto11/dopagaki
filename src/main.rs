@@ -43,8 +43,10 @@ fn main() -> Result<()> {
             }
             player::play(&urls)
         }
+        // 引数なし(cargo run / task-varのshortsセッション)は常駐再生
+        Some("standalone") | None => daemon::standalone(),
         _ => {
-            eprintln!("usage: dopagaki <on | off | status | hook-start | hook-stop | pause | resume | pane-player | play <URL>... | blit-test [pane_id] [image.jpg]>");
+            eprintln!("usage: dopagaki <standalone | on | off | status | hook-start | hook-stop | pause | resume | pane-player | play <URL>... | blit-test [pane_id] [image.jpg]>");
             std::process::exit(2);
         }
     }

@@ -44,6 +44,23 @@ Claude Code 上で `/dopagaki on` と入力するだけ。
 
 有効化するとバックグラウンドでおすすめフィードの取得が始まる（10〜30秒）。
 
+### スタンドアロン常駐モード（task-var 連携）
+
+hooks とは独立に、tmux ペイン内で動画を連続再生し続けるモード。
+task-var のタスクバーで Shorts アイコンをタップすると、`shorts` セッション内で
+これが起動される。
+
+```sh
+dopagaki standalone   # 引数なし（cargo run --release）でも同じ
+```
+
+- mpv が終了しても次の動画で自動再開する
+- セッションが非表示（別セッション表示中）の間は描画と再生を自動一時停止し、
+  再表示で再開する（`#{session_attached}` で判定）
+- hooks（hook-start / hook-stop）とは相互に排他: standalone 実行中は hooks 側が
+  何もしない（PID は `tmp/standalone.pid` で管理）
+- 終了はペイン/セッションの kill（SIGTERM/SIGHUP で後片付けして終了する）
+
 ### ペイン内キー操作
 
 | キー | 動作 |

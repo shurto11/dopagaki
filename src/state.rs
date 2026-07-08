@@ -24,6 +24,11 @@ pub fn queue_file() -> PathBuf {
 pub fn fetch_pid_file() -> PathBuf {
     tmp_dir().join("fetch.pid")
 }
+/// standaloneモード(task-var等から起動する常駐再生)のPID。
+/// hook流(player.pid)とは別ファイルにして、Stop hookのhook-stopに殺されないようにする
+pub fn standalone_pid_file() -> PathBuf {
+    tmp_dir().join("standalone.pid")
+}
 /// pane-playerが現在の描画領域を"x,y,w,h"で記録する(hook-stopの残像クリア用)
 pub fn region_file() -> PathBuf {
     tmp_dir().join("region")
